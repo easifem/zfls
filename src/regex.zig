@@ -241,7 +241,7 @@ pub const Regex = struct {
     /// `matchAt` without the prefilter, for comparing against it in tests
     pub fn matchAtUnfiltered(self: *const Regex, input: []const u8, pos: usize) ?Match {
         var m: Match = .{ .input = input, .ngroups = self.ngroups };
-        if (self.run(0, input, pos, &m.slots, null, false)) return m;
+        if (self.run(0, input, pos, &m.slots, null, false, 0)) return m;
         return null;
     }
 
@@ -253,12 +253,20 @@ pub const Regex = struct {
     /// Python `pattern.fullmatch(s)`
     pub fn fullmatch(self: *const Regex, input: []const u8) ?Match {
         var m: Match = .{ .input = input, .ngroups = self.ngroups };
-        if (self.run(0, input, 0, &m.slots, input.len, false)) return m;
+        if (self.run(0, input, 0, &m.slots, input.len, false, 0)) return m;
         return null;
     }
 
     /// Python `pattern.search(s, pos)`
     pub fn searchAt(self: *const Regex, input: []const u8, pos: usize) ?Match {
+        const outer = !searching;
+        if (outer) {
+            searching = true;
+            steps_left = step_budget;
+        }
+        defer if (outer) {
+            searching = false;
+        };
         var i = pos;
         while (i <= input.len) : (i += 1) {
             // only positions where a match can start
@@ -360,6 +368,21 @@ pub const Regex = struct {
         restore_reg: struct { reg: u16, val: usize },
     };
 
+    // The backtracking stack of a thread, shared by nested runs (a lookaround
+    // starts where the run around it is): a buffer of the run's own was
+    // filled with 0xaa at every run, in the safe build
+    threadlocal var scratch: [1024]Frame = undefined;
+
+    /// The backtracking steps a match, or a search over all its starting
+    /// positions, may take: a pattern such as `F\((.*),(.*),...\)` on a
+    /// line of commas without `)` would otherwise backtrack for ever. Past
+    /// it there is no match; ordinary patterns on long lines take far fewer
+    const step_budget: usize = 1 << 22;
+    threadlocal var steps_left: usize = 0;
+    /// A search is running, whose budget its matches share
+    threadlocal var searching: bool = false;
+
+    /// `base`: where in `scratch` this run's stack starts
     fn run(
         self: *const Regex,
         prog_index: usize,
@@ -368,6 +391,7 @@ pub const Regex = struct {
         slots: *[max_slots]?usize,
         required_end: ?usize,
         is_sub: bool,
+        base: usize,
     ) bool {
         const prog = self.progs[prog_index];
         var regs: [max_loop_regs]usize = undefined;
@@ -375,9 +399,9 @@ pub const Regex = struct {
         // search, which runs this at every position
         @memset(regs[0..self.nloop_regs], std.math.maxInt(usize));
         if (!is_sub) @memset(slots[0 .. @as(usize, self.ngroups) * 2], null);
+        if (!is_sub and !searching) steps_left = step_budget;
 
-        var stack_buf: [256]Frame = undefined;
-        var stack: std.ArrayList(Frame) = .initBuffer(&stack_buf);
+        var stack: std.ArrayList(Frame) = .initBuffer(if (base < scratch.len) scratch[base..] else scratch[0..0]);
         var heap_stack: std.ArrayList(Frame) = .empty;
         defer heap_stack.deinit(std.heap.page_allocator);
         var using_heap = false;
@@ -413,7 +437,7 @@ pub const Regex = struct {
                 },
                 .split => |targets| {
                     const fr: Frame = .{ .branch = .{ .pc = targets[1], .pos = pos } };
-                    push(&stack, &heap_stack, &using_heap, fr);
+                    if (!push(&stack, &heap_stack, &using_heap, fr)) return false;
                     pc = targets[0];
                     break :blk true;
                 },
@@ -422,7 +446,7 @@ pub const Regex = struct {
                     break :blk true;
                 },
                 .save => |s| {
-                    push(&stack, &heap_stack, &using_heap, .{ .restore = .{ .slot = s, .val = slots[s] } });
+                    if (!push(&stack, &heap_stack, &using_heap, .{ .restore = .{ .slot = s, .val = slots[s] } })) return false;
                     slots[s] = pos;
                     pc += 1;
                     break :blk true;
@@ -435,7 +459,7 @@ pub const Regex = struct {
                     break :blk false;
                 },
                 .look => |l| {
-                    const matched = self.runLook(l.prog, input, pos, l.behind, slots);
+                    const matched = self.runLook(l.prog, input, pos, l.behind, slots, base + stack.items.len);
                     if (matched != l.negate) {
                         pc += 1;
                         break :blk true;
@@ -456,7 +480,7 @@ pub const Regex = struct {
                     break :blk true;
                 },
                 .loop_mark => |r| {
-                    push(&stack, &heap_stack, &using_heap, .{ .restore_reg = .{ .reg = r, .val = regs[r] } });
+                    if (!push(&stack, &heap_stack, &using_heap, .{ .restore_reg = .{ .reg = r, .val = regs[r] } })) return false;
                     regs[r] = pos;
                     pc += 1;
                     break :blk true;
@@ -479,6 +503,8 @@ pub const Regex = struct {
             };
             if (ok) continue;
             // backtrack
+            if (steps_left == 0) return false;
+            steps_left -= 1;
             while (true) {
                 const fr = pop(&stack, &heap_stack, &using_heap) orelse return false;
                 switch (fr) {
@@ -494,16 +520,19 @@ pub const Regex = struct {
         }
     }
 
-    fn push(stack: *std.ArrayList(Frame), heap: *std.ArrayList(Frame), using_heap: *bool, fr: Frame) void {
+    /// Whether `fr` is kept; false when memory runs out, and the match gives
+    /// up as when its step budget does (#966)
+    fn push(stack: *std.ArrayList(Frame), heap: *std.ArrayList(Frame), using_heap: *bool, fr: Frame) bool {
         if (!using_heap.*) {
             if (stack.items.len < stack.capacity) {
                 stack.appendAssumeCapacity(fr);
-                return;
+                return true;
             }
-            heap.appendSlice(std.heap.page_allocator, stack.items) catch @panic("regex: out of memory");
+            heap.appendSlice(std.heap.page_allocator, stack.items) catch return false;
             using_heap.* = true;
         }
-        heap.append(std.heap.page_allocator, fr) catch @panic("regex: out of memory");
+        heap.append(std.heap.page_allocator, fr) catch return false;
+        return true;
     }
 
     fn pop(stack: *std.ArrayList(Frame), heap: *std.ArrayList(Frame), using_heap: *bool) ?Frame {
@@ -511,14 +540,14 @@ pub const Regex = struct {
         return stack.pop();
     }
 
-    fn runLook(self: *const Regex, prog: u16, input: []const u8, pos: usize, behind: bool, slots: *[max_slots]?usize) bool {
+    fn runLook(self: *const Regex, prog: u16, input: []const u8, pos: usize, behind: bool, slots: *[max_slots]?usize, base: usize) bool {
         var tmp: [max_slots]?usize = slots.*;
-        if (!behind) return self.run(prog, input, pos, &tmp, null, true);
+        if (!behind) return self.run(prog, input, pos, &tmp, null, true, base);
         var j: usize = pos + 1;
         while (j > 0) {
             j -= 1;
             tmp = slots.*;
-            if (self.run(prog, input, j, &tmp, pos, true)) return true;
+            if (self.run(prog, input, j, &tmp, pos, true, base)) return true;
         }
         return false;
     }
@@ -778,4 +807,33 @@ test "sub, split, findall" {
 test "nested empty loops terminate" {
     try expectMatch("(a*)*b", .{}, "aab", "aab");
     try expectMatch("(a*)*", .{}, "c", "");
+}
+
+test "a lookahead backtracks deeper than the shared stack" {
+    // the lookahead's run starts after the stack of the run around it, and
+    // spills to the heap when the thread's buffer is full
+    const a = testing.allocator;
+    const input = try a.alloc(u8, 5000);
+    defer a.free(input);
+    @memset(input, 'a');
+    input[input.len - 1] = 'c';
+    var re = try Regex.compile(a, "(a|b)*(?=(a|b)*c)", .{});
+    defer re.deinit();
+    const m = re.match(input).?;
+    try testing.expectEqual(@as(usize, input.len - 1), m.end(0));
+    var neg = try Regex.compile(a, "x?(?!(a|b)*d)", .{});
+    defer neg.deinit();
+    try testing.expect(neg.match(input) != null);
+}
+
+test "a pattern that backtracks without end gives up: no match" {
+    const a = std.testing.allocator;
+    var re = try Regex.compile(a, "\\bF\\s*\\((.*),(.*),(.*),(.*),(.*),(.*),(.*),(.*),(.*),(.*),(.*),(.*)\\)", .{});
+    defer re.deinit();
+    var line: [302]u8 = undefined;
+    @memcpy(line[0..2], "F(");
+    @memset(line[2..], ',');
+    try std.testing.expect(re.search(&line) == null);
+    // and the budget is the search's: the next one has its own
+    try std.testing.expect(re.search("F(1,2,3,4,5,6,7,8,9,10,11,12)") != null);
 }
